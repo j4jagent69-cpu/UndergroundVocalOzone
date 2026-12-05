@@ -1,0 +1,100 @@
+name: Build VST3 (Windows + macOS)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+env:
+  BUILD_TYPE: Release
+  PLUGIN_NAME: UndergroundVocalOzone
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            artifact: UndergroundVocalOzone-VST3-Windows
+          - name: macOS
+            os: macos-latest
+            artifact: UndergroundVocalOzone-VST3-macOS
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Cache di JUCE per non riscaricarlo a ogni build
+      - name: Cache JUCE
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/deps
+          key: juce-8.0.10-${{ runner.os }}
+          restore-keys: juce-8.0.10-
+
+      - name: Configure (CMake)
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
+          -DFETCHCONTENT_BASE_DIR="${{ github.workspace }}/deps"
+          -DUVO_JUCE_TAG=8.0.10
+          -DUVO_COPY_AFTER_BUILD=OFF
+
+      - name: Build
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel
+
+      # ---------------- Pacchettizzazione ----------------
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $src = "build/${{ env.PLUGIN_NAME }}_artefacts/${{ env.BUILD_TYPE }}/VST3/${{ env.PLUGIN_NAME }}.vst3"
+          if (-not (Test-Path $src)) { Get-ChildItem -Recurse build -Filter *.vst3 | Select-Object FullName; throw "VST3 non trovato" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Recurse -Force $src dist/
+          Compress-Archive -Path "dist/${{ env.PLUGIN_NAME }}.vst3" -DestinationPath "${{ matrix.artifact }}.zip" -Force
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          SRC="build/${PLUGIN_NAME}_artefacts/${BUILD_TYPE}/VST3/${PLUGIN_NAME}.vst3"
+          if [ ! -d "$SRC" ]; then find build -name "*.vst3"; echo "VST3 non trovato"; exit 1; fi
+          # firma ad-hoc (necessaria per il caricamento su Apple Silicon)
+          codesign --force --deep --sign - "$SRC"
+          ditto -c -k --sequesterRsrc --keepParent "$SRC" "${{ matrix.artifact }}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  # Crea una Release su GitHub quando fai push di un tag tipo v0.1.0
+  release:
+    name: Publish Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release/*.zip
+          generate_release_notes: true

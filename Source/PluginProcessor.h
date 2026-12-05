@@ -1,276 +1,184 @@
-#include "PluginProcessor.h"
-#include "PluginEditor.h"
+#pragma once
 
-namespace
-{
-    // Aggiorna il picco "dall'ultima lettura" (max-hold, la GUI lo azzera con exchange)
-    void updatePeak (std::atomic<float>& target, const juce::AudioBuffer<float>& buffer) noexcept
-    {
-        float peak = 0.0f;
-        const int n = buffer.getNumSamples();
+#include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_dsp/juce_dsp.h>
 
-        for (int ch = 0; ch < juce::jmin (2, buffer.getNumChannels()); ++ch)
-            peak = juce::jmax (peak, buffer.getMagnitude (ch, 0, n));
+#include <array>
+#include <atomic>
+#include <cstdint>
 
-        if (peak > target.load (std::memory_order_relaxed))
-            target.store (peak, std::memory_order_relaxed);
-    }
-}
+#include "Parameters.h"
 
-//==============================================================================
-UndergroundVocalOzoneAudioProcessor::UndergroundVocalOzoneAudioProcessor()
-    : AudioProcessor (BusesProperties()
-                        .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
-                        .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
-      apvts       (*this, nullptr, "UVO_STATE", uvo::createParameterLayout()),
-      dynamicEQ   (apvts),
-      deEsser     (apvts),
-      dualComp    (apvts),
-      exciter     (apvts),
-      imagerSpace (apvts),
-      maximizer   (apvts)
-{
-    // Ordine della catena = ordine della barra moduli (vedi uvo::ModuleId)
-    modules[(size_t) uvo::ModuleId::DynamicEQ]   = &dynamicEQ;
-    modules[(size_t) uvo::ModuleId::DeEsser]     = &deEsser;
-    modules[(size_t) uvo::ModuleId::DualComp]    = &dualComp;
-    modules[(size_t) uvo::ModuleId::Exciter]     = &exciter;
-    modules[(size_t) uvo::ModuleId::ImagerSpace] = &imagerSpace;
-    modules[(size_t) uvo::ModuleId::Maximizer]   = &maximizer;
+#include "DSP/ChainModule.h"
+#include "DSP/BypassableStage.h"
 
-    masterBypassParam = apvts.getRawParameterValue (uvo::pid::masterBypass);
-    inGainParam       = apvts.getRawParameterValue (uvo::pid::inGain);
-    outGainParam      = apvts.getRawParameterValue (uvo::pid::outGain);
-
-    for (int m = 0; m < uvo::kNumModules; ++m)
-    {
-        bypassParams[(size_t) m] = apvts.getRawParameterValue (uvo::moduleBypassId (m));
-        soloParams  [(size_t) m] = apvts.getRawParameterValue (uvo::moduleSoloId (m));
-        jassert (bypassParams[(size_t) m] != nullptr && soloParams[(size_t) m] != nullptr);
-    }
-
-    jassert (masterBypassParam != nullptr && inGainParam != nullptr && outGainParam != nullptr);
-}
+// Moduli DSP (implementati nei prossimi step)
+#include "DSP/DynamicEQ.h"
+#include "DSP/DeEsser.h"
+#include "DSP/DualComp.h"
+#include "DSP/Exciter.h"
+#include "DSP/ImagerSpace.h"
+#include "DSP/Maximizer.h"
 
 //==============================================================================
-void UndergroundVocalOzoneAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
+/** Buffer circolare lock-free (mono) per l'analizzatore di spettro.
+    Il thread audio scrive, la GUI legge gli ultimi N campioni. */
+class AnalyzerRing
 {
-    maxBlockSize = juce::jmax (1, samplesPerBlock);
+public:
+    static constexpr int kSize = 16384;               // potenza di 2
+    static constexpr std::uint32_t kMask = (std::uint32_t) kSize - 1u;
 
-    const juce::dsp::ProcessSpec spec { sampleRate,
-                                        (juce::uint32) maxBlockSize,
-                                        (juce::uint32) 2 };
+    AnalyzerRing() { clear(); }
 
-    inputGain.prepare (spec);
-    outputGain.prepare (spec);
-    inputGain.setRampDurationSeconds (0.02);
-    outputGain.setRampDurationSeconds (0.02);
-    inputGain.setGainDecibels (inGainParam->load());
-    outputGain.setGainDecibels (outGainParam->load());
-    inputGain.reset();
-    outputGain.reset();
-
-    // 1) prepara i moduli  2) leggi la latenza  3) prepara gli stadi di bypass
-    int totalLatency = 0;
-
-    for (auto* module : modules)
+    void clear() noexcept
     {
-        module->prepare (spec);
-        totalLatency += module->getLatencySamples();
+        for (auto& s : samples)
+            s.store (0.0f, std::memory_order_relaxed);
+        writeIndex.store (0u, std::memory_order_relaxed);
     }
 
-    for (size_t m = 0; m < modules.size(); ++m)
-        stages[m].prepare (spec, modules[m]->getLatencySamples());
-
-    masterStage.prepare (spec, totalLatency);
-
-    setLatencySamples (totalLatency);
-
-    analyzerInput.clear();
-    analyzerPostEQ.clear();
-    analyzerOutput.clear();
-    inputPeak.store (0.0f);
-    outputPeak.store (0.0f);
-}
-
-void UndergroundVocalOzoneAudioProcessor::releaseResources()
-{
-}
-
-bool UndergroundVocalOzoneAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
-{
-    // Solo stereo -> stereo (Imager e delay ping-pong richiedono due canali)
-    return layouts.getMainInputChannelSet()  == juce::AudioChannelSet::stereo()
-        && layouts.getMainOutputChannelSet() == juce::AudioChannelSet::stereo();
-}
-
-//==============================================================================
-void UndergroundVocalOzoneAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
-{
-    juce::ScopedNoDenormals noDenormals;
-
-    const int totalIn    = getTotalNumInputChannels();
-    const int totalOut   = getTotalNumOutputChannels();
-    const int numSamples = buffer.getNumSamples();
-
-    for (int ch = totalIn; ch < totalOut; ++ch)
-        buffer.clear (ch, 0, numSamples);
-
-    if (buffer.getNumChannels() < 2 || numSamples <= 0 || maxBlockSize <= 0)
-        return;
-
-    // Tempo dell'host (per il delay sincronizzato)
-    if (auto* playHead = getPlayHead())
-        if (auto position = playHead->getPosition())
-            if (auto bpm = position->getBpm())
-                if (*bpm > 1.0)
-                    hostBpm = *bpm;
-
-    for (auto* module : modules)
-        module->setHostTempo (hostBpm);
-
-    // Se l'host manda blocchi piu' grandi di quelli dichiarati in prepareToPlay,
-    // li spezziamo: tutti i moduli possono cosi' assumere n <= maximumBlockSize.
-    int pos = 0;
-
-    while (pos < numSamples)
+    /** Thread audio: aggiunge il downmix mono del buffer. */
+    void push (const juce::AudioBuffer<float>& buffer) noexcept
     {
-        const int n = juce::jmin (maxBlockSize, numSamples - pos);
+        const int n   = buffer.getNumSamples();
+        const int nch = buffer.getNumChannels();
+        if (nch <= 0 || n <= 0)
+            return;
 
-        juce::AudioBuffer<float> chunk (buffer.getArrayOfWritePointers(), 2, pos, n);
-        processChunk (chunk);
+        const float* l = buffer.getReadPointer (0);
+        const float* r = nch > 1 ? buffer.getReadPointer (1) : l;
 
-        pos += n;
-    }
-}
+        std::uint32_t w = writeIndex.load (std::memory_order_relaxed);
 
-void UndergroundVocalOzoneAudioProcessor::processChunk (juce::AudioBuffer<float>& chunk)
-{
-    // Meter e analizzatore d'ingresso: segnale grezzo, prima di tutto
-    updatePeak (inputPeak, chunk);
-    analyzerInput.push (chunk);
+        for (int i = 0; i < n; ++i)
+        {
+            samples[(size_t) (w & kMask)].store (0.5f * (l[i] + r[i]), std::memory_order_relaxed);
+            ++w;
+        }
 
-    // Bypass globale (con crossfade e dry compensato in latenza)
-    const bool masterActive = masterBypassParam->load() < 0.5f;
-
-    if (masterActive && masterStage.isFullyBypassed())
-        resetChain();
-
-    masterStage.process (chunk, masterActive,
-                         [this] (juce::AudioBuffer<float>& b) { processChain (b); });
-
-    // Meter e analizzatore d'uscita: segnale finale del plugin
-    updatePeak (outputPeak, chunk);
-    analyzerOutput.push (chunk);
-}
-
-void UndergroundVocalOzoneAudioProcessor::processChain (juce::AudioBuffer<float>& buffer)
-{
-    // ---- Input gain ------------------------------------------------------------
-    {
-        inputGain.setGainDecibels (inGainParam->load());
-        juce::dsp::AudioBlock<float> block (buffer);
-        inputGain.process (juce::dsp::ProcessContextReplacing<float> (block));
+        writeIndex.store (w, std::memory_order_release);
     }
 
-    // ---- Solo: se almeno un modulo e' in solo, processano SOLO i moduli in solo ----
-    bool anySolo = false;
-    for (auto* s : soloParams)
-        anySolo = anySolo || (s->load() >= 0.5f);
-
-    // ---- Moduli in serie: EQ > De-Esser > Comp > Exciter > Imager/Space > Maximizer
-    for (size_t m = 0; m < modules.size(); ++m)
+    /** Thread GUI: copia gli ultimi numSamples campioni (in ordine temporale) in dest. */
+    void copyLatest (float* dest, int numSamples) const noexcept
     {
-        const bool bypassed = bypassParams[m]->load() >= 0.5f;
-        const bool soloed   = soloParams[m]->load()   >= 0.5f;
-        const bool active   = ! bypassed && (! anySolo || soloed);
+        numSamples = juce::jmin (numSamples, kSize);
 
-        auto* module = modules[m];
+        const std::uint32_t end   = writeIndex.load (std::memory_order_acquire);
+        const std::uint32_t start = end - (std::uint32_t) numSamples;
 
-        // Riattivazione dopo un bypass completo: lo stato interno e' vecchio, azzeralo
-        if (active && stages[m].isFullyBypassed())
-            module->reset();
-
-        stages[m].process (buffer, active,
-                           [module] (juce::AudioBuffer<float>& b) { module->process (b); });
-
-        // Tap post-EQ per la curva "dopo" dell'analizzatore
-        if (m == (size_t) uvo::ModuleId::DynamicEQ)
-            analyzerPostEQ.push (buffer);
+        for (int i = 0; i < numSamples; ++i)
+            dest[i] = samples[(size_t) ((start + (std::uint32_t) i) & kMask)].load (std::memory_order_relaxed);
     }
 
-    // ---- Output gain -------------------------------------------------------------
-    {
-        outputGain.setGainDecibels (outGainParam->load());
-        juce::dsp::AudioBlock<float> block (buffer);
-        outputGain.process (juce::dsp::ProcessContextReplacing<float> (block));
-    }
-}
-
-void UndergroundVocalOzoneAudioProcessor::resetChain()
-{
-    for (auto* module : modules)
-        module->reset();
-
-    inputGain.reset();
-    outputGain.reset();
-}
+private:
+    std::array<std::atomic<float>, (size_t) kSize> samples;
+    std::atomic<std::uint32_t> writeIndex { 0u };
+};
 
 //==============================================================================
-juce::AudioProcessorEditor* UndergroundVocalOzoneAudioProcessor::createEditor()
+class UndergroundVocalOzoneAudioProcessor : public juce::AudioProcessor
 {
-    return new UndergroundVocalOzoneAudioProcessorEditor (*this);
-}
+public:
+    using APVTS = juce::AudioProcessorValueTreeState;
 
-juce::AudioProcessorParameter* UndergroundVocalOzoneAudioProcessor::getBypassParameter() const
-{
-    return apvts.getParameter (uvo::pid::masterBypass);
-}
+    UndergroundVocalOzoneAudioProcessor();
+    ~UndergroundVocalOzoneAudioProcessor() override = default;
 
-//==============================================================================
-void UndergroundVocalOzoneAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
-{
-    auto state = apvts.copyState();
+    //==========================================================================
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
+    bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
+    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    using AudioProcessor::processBlock;
 
-    if (auto xml = state.createXml())
-        copyXmlToBinary (*xml, destData);
-}
+    //==========================================================================
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
 
-void UndergroundVocalOzoneAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
-{
-    if (auto xml = getXmlFromBinary (data, sizeInBytes))
-        if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
-}
+    //==========================================================================
+    const juce::String getName() const override { return JucePlugin_Name; }
+    bool   acceptsMidi() const override  { return false; }
+    bool   producesMidi() const override { return false; }
+    bool   isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 3.0; }   // delay + reverb
 
-//==============================================================================
-int UndergroundVocalOzoneAudioProcessor::getSelectedModule() const
-{
-    return juce::jlimit (0, uvo::kNumModules - 1, (int) apvts.state.getProperty ("selectedModule", 0));
-}
+    int  getNumPrograms() override    { return 1; }
+    int  getCurrentProgram() override { return 0; }
+    void setCurrentProgram (int) override {}
+    const juce::String getProgramName (int) override { return {}; }
+    void changeProgramName (int, const juce::String&) override {}
 
-void UndergroundVocalOzoneAudioProcessor::setSelectedModule (int moduleIndex)
-{
-    apvts.state.setProperty ("selectedModule",
-                             juce::jlimit (0, uvo::kNumModules - 1, moduleIndex),
-                             nullptr);
-}
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
 
-juce::Point<int> UndergroundVocalOzoneAudioProcessor::getSavedEditorSize() const
-{
-    return { juce::jlimit (900,  2400, (int) apvts.state.getProperty ("editorW", 1180)),
-             juce::jlimit (560,  1500, (int) apvts.state.getProperty ("editorH", 740)) };
-}
+    /** Collega il pulsante Bypass dell'host al nostro bypass globale. */
+    juce::AudioProcessorParameter* getBypassParameter() const override;
 
-void UndergroundVocalOzoneAudioProcessor::setSavedEditorSize (int width, int height)
-{
-    apvts.state.setProperty ("editorW", width,  nullptr);
-    apvts.state.setProperty ("editorH", height, nullptr);
-}
+    //==========================================================================
+    //  Accesso per la GUI
+    //==========================================================================
+    APVTS& getAPVTS() noexcept { return apvts; }
 
-//==============================================================================
-// Entry point richiesto da JUCE
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new UndergroundVocalOzoneAudioProcessor();
-}
+    // Moduli DSP (la GUI legge i meter: gain reduction, loudness, ecc.)
+    uvo::DynamicEQ&   getDynamicEQ()   noexcept { return dynamicEQ; }
+    uvo::DeEsser&     getDeEsser()     noexcept { return deEsser; }
+    uvo::DualComp&    getDualComp()    noexcept { return dualComp; }
+    uvo::Exciter&     getExciter()     noexcept { return exciter; }
+    uvo::ImagerSpace& getImagerSpace() noexcept { return imagerSpace; }
+    uvo::Maximizer&   getMaximizer()   noexcept { return maximizer; }
+
+    // Tap per l'analizzatore di spettro
+    const AnalyzerRing& getAnalyzerInput()  const noexcept { return analyzerInput; }
+    const AnalyzerRing& getAnalyzerPostEQ() const noexcept { return analyzerPostEQ; }
+    const AnalyzerRing& getAnalyzerOutput() const noexcept { return analyzerOutput; }
+
+    /** Picco (lineare) dall'ultima lettura: la GUI lo consuma e applica il proprio decay. */
+    float consumeInputPeak()  noexcept { return inputPeak.exchange (0.0f, std::memory_order_relaxed); }
+    float consumeOutputPeak() noexcept { return outputPeak.exchange (0.0f, std::memory_order_relaxed); }
+
+    // Stato dell'interfaccia salvato insieme al preset/progetto
+    int  getSelectedModule() const;
+    void setSelectedModule (int moduleIndex);
+    juce::Point<int> getSavedEditorSize() const;
+    void setSavedEditorSize (int width, int height);
+
+private:
+    void processChunk (juce::AudioBuffer<float>& chunk);
+    void processChain (juce::AudioBuffer<float>& buffer);
+    void resetChain();
+
+    //==========================================================================
+    // NB: apvts deve essere dichiarato PRIMA dei moduli (che lo usano nel costruttore)
+    APVTS apvts;
+
+    uvo::DynamicEQ   dynamicEQ;
+    uvo::DeEsser     deEsser;
+    uvo::DualComp    dualComp;
+    uvo::Exciter     exciter;
+    uvo::ImagerSpace imagerSpace;
+    uvo::Maximizer   maximizer;
+
+    std::array<uvo::ChainModule*, (size_t) uvo::kNumModules>    modules {};
+    std::array<uvo::BypassableStage, (size_t) uvo::kNumModules> stages;
+    uvo::BypassableStage masterStage;
+
+    juce::dsp::Gain<float> inputGain, outputGain;
+
+    // Parametri globali (puntatori atomici cached)
+    std::atomic<float>* masterBypassParam = nullptr;
+    std::atomic<float>* inGainParam       = nullptr;
+    std::atomic<float>* outGainParam      = nullptr;
+    std::array<std::atomic<float>*, (size_t) uvo::kNumModules> bypassParams {};
+    std::array<std::atomic<float>*, (size_t) uvo::kNumModules> soloParams {};
+
+    // Analisi / meter
+    AnalyzerRing analyzerInput, analyzerPostEQ, analyzerOutput;
+    std::atomic<float> inputPeak { 0.0f }, outputPeak { 0.0f };
+
+    int    maxBlockSize = 0;
+    double hostBpm      = 120.0;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UndergroundVocalOzoneAudioProcessor)
+};

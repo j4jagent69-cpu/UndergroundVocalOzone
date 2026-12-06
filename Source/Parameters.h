@@ -206,7 +206,7 @@ namespace detail
         auto attrs = juce::AudioParameterFloatAttributes()
                         .withLabel (unit)
                         .withStringFromValueFunction ([decimals] (float v, int) { return juce::String (v, decimals); })
-                        .withValueFromTextFunction ([] (const juce::String& t) { return t.getFloatValue(); });
+                        .withValueFromStringFunction ([] (const juce::String& t) { return t.getFloatValue(); });
 
         return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, kParamVersion },
                                                             name, range, def, attrs);
@@ -221,7 +221,7 @@ namespace detail
 
         auto attrs = juce::AudioParameterFloatAttributes()
                         .withStringFromValueFunction (&freqToText)
-                        .withValueFromTextFunction (&textToFreq);
+                        .withValueFromStringFunction (&textToFreq);
 
         return std::make_unique<juce::AudioParameterFloat> (juce::ParameterID { id, kParamVersion },
                                                             name, range, def, attrs);
